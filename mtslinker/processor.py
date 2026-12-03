@@ -18,6 +18,7 @@ warnings.simplefilter("ignore")
 
 
 from mtslinker.downloader import download_video_chunks
+from mtslinker.events import emit
 from mtslinker.runtime import OPTIONS
 from mtslinker.media_source import probe_source
 
@@ -540,6 +541,7 @@ def compile_final_video_ffmpeg(
         # always safe even when one of the progress fields is unavailable.
         bar_format='{l_bar}{bar}| {n}/{total}s [{elapsed}<{remaining}, {rate_fmt}]',
     )
+    emit("render", 0)
     try:
         last_time = 0.0
         for line in process.stdout or []:
@@ -551,6 +553,7 @@ def compile_final_video_ffmpeg(
                 current_time = value / 1_000_000
                 progress.update(max(0.0, min(current_time, total_duration) - last_time))
                 last_time = min(current_time, total_duration)
+                emit("render", min(99, 100 * last_time / total_duration))
             elif line.strip() == 'progress=end':
                 progress.update(max(0.0, total_duration - last_time))
         process.wait()
@@ -558,6 +561,7 @@ def compile_final_video_ffmpeg(
         error_output = error_log.read()
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, output=error_output)
+        emit("render", 100)
     finally:
         if process.poll() is None:
             process.terminate()

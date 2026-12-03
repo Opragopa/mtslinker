@@ -6,6 +6,7 @@ import httpx
 import logging
 import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
+from mtslinker.events import emit
 
 from mtslinker.transfer import Transfers, TIMEOUT, RETRIES, resource_path
 
@@ -122,6 +123,9 @@ def download_video_chunks(
                     bar.update(downloaded_bytes)
                 elif total_bytes:
                     bar.refresh()
+                total = sum(b.total or 0 for b in bars.values())
+                done = sum(b.n for b in bars.values())
+                emit("download", min(99, 100 * done / total) if total else 0)
         return update
 
     results = [None] * len(urls)
@@ -151,5 +155,6 @@ def download_video_chunks(
     finally:
         for bar in bars.values():
             bar.close()
+    emit("download", 100)
     by_url = dict(zip(urls, results))
     return [by_url[url] for url in original_urls]

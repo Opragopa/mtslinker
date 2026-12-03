@@ -10,6 +10,7 @@ setup(
         'tqdm>=4.66.6',
     ],
     entry_points={
+        'gui_scripts': ['mtslinker-gui=mtslinker.gui:main'],
         'console_scripts': [
             'mtslinker=mtslinker.cli:main',
         ],

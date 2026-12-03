@@ -49,3 +49,52 @@ def configure_console():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(errors='replace')
+
+
+def system_memory():
+    """Physical RAM in bytes; None when the OS cannot report it."""
+    try:
+        if sys.platform == 'win32':
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong),
+                            ('total', ctypes.c_ulonglong), ('available', ctypes.c_ulonglong),
+                            ('page_total', ctypes.c_ulonglong), ('page_available', ctypes.c_ulonglong),
+                            ('virtual_total', ctypes.c_ulonglong), ('virtual_available', ctypes.c_ulonglong),
+                            ('extended', ctypes.c_ulonglong)]
+            status = MemoryStatus(); status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.total
+        elif sys.platform == 'darwin':
+            return int(subprocess.check_output(['sysctl', '-n', 'hw.memsize'], timeout=3, stderr=subprocess.DEVNULL))
+        else:
+            return os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        pass
+    return None
+
+
+def system_report():
+    import platform
+    cpu = os.cpu_count() or 1
+    memory = system_memory()
+    return {'os': platform.system(), 'arch': platform.machine(), 'cpu': cpu,
+            'ram_gib': round(memory / 1024**3, 1) if memory else None,
+            'recommended': choose_profile(cpu, memory)}
+
+
+def choose_profile(cpu, memory):
+    if cpu <= 2 or (memory is not None and memory <= 4 * 1024**3):
+        return 'low'
+    if cpu <= 4 or memory is None or memory <= 8 * 1024**3:
+        return 'balanced'
+    return 'normal'
+
+
+def apply_profile(profile='auto', threads=0):
+    selected = system_report()['recommended'] if profile == 'auto' else profile
+    defaults = {'low': (2, 2), 'balanced': (4, 4), 'normal': (8, 8)}
+    workers, cpu_threads = defaults[selected]
+    OPTIONS.low_resource = selected == 'low'
+    OPTIONS.threads = threads or min(cpu_threads, os.cpu_count() or 1)
+    return selected, workers

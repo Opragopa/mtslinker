@@ -1,4 +1,6 @@
 import hashlib
+import io
+from contextlib import redirect_stderr
 import os
 import socket
 import tempfile
@@ -104,7 +106,7 @@ class TransferTests(unittest.TestCase):
         Handler.etag='"v2"'; Handler.calls=[]
         self.fetch(); self.assertGreater(len(Handler.calls),1)
     def test_duplicate_urls_and_basename_collision(self):
-        with patch('mtslinker.downloader.tqdm.tqdm'):
+        with redirect_stderr(io.StringIO()):
             paths=download_video_chunks([self.url,self.url,self.url+'?other=1'],self.temp.name,max_workers=3)
         self.assertEqual(paths[0],paths[1]); self.assertNotEqual(paths[0],paths[2])
         for path in paths:
