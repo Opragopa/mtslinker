@@ -91,7 +91,7 @@ mtslinker "RECORD_URL" --multitrack
 На Windows после обновления клона из основной ветки:
 
 ```powershell
-git pull --ff-only origin main
+git pull --ff-only origin master
 python -m pip install -e .
 python -m mtslinker.cli "RECORD_URL"
 ```
@@ -131,3 +131,55 @@ Range или возвращает неправильный диапазон, ф�
 MoviePy fallback сохраняет `--multitrack`. stderr ffmpeg читается через временный
 файл, поэтому поток ошибок не блокирует рендер. После завершения закрываются
 клипы и дочерние процессы. Требуется MoviePy 2.1.1–2.x.
+
+## Windows: установка и запуск
+
+Нужны Python 3.12 (с Python Launcher `py`) и FFmpeg с `ffprobe`, доступные в PATH.
+После установки FFmpeg откройте новый PowerShell и проверьте:
+
+```powershell
+py -3.12 --version
+ffmpeg -version
+ffprobe -version
+git clone https://github.com/Opragopa/mtslinker.git
+cd mtslinker
+.\setup-windows.cmd
+.\mtslinker-windows.cmd --doctor
+.\mtslinker-windows.cmd "RECORD_URL"
+```
+
+Скрипт создаёт `.venv` и устанавливает зависимости через её Python. Активация
+окружения и изменение ExecutionPolicy не требуются. Кавычки вокруг URL обязательны,
+если в ссылке есть `&`. Для длинных путей используйте короткую папку, например
+`C:\mtslinker`. Записи сохраняются в текущую рабочую папку.
+
+Обновление:
+
+```powershell
+git pull --ff-only origin master
+.\setup-windows.cmd
+```
+
+## Слабое железо
+
+```powershell
+.\mtslinker-windows.cmd "RECORD_URL" --low-resource
+```
+
+На macOS/Linux: `mtslinker "RECORD_URL" --low-resource`.
+В этом режиме по умолчанию используются два HTTP-соединения, два CPU-потока,
+выходной размер не больше 1280×720 с сохранением пропорций. FPS остаётся 25.
+Файлы сначала описываются через ffprobe: декодеры MoviePy не открываются для
+каждого фрагмента заранее. При ошибке аппаратного кодировщика сборка повторяется
+через ffmpeg/libx264, без запуска тяжёлого fallback MoviePy.
+Это ограничивает нагрузку, но не гарантирует фиксированный расход RAM: он зависит
+от количества и размеров одновременно активных источников.
+
+Более строгие ограничения: `--low-resource --download-workers 1 --threads 1`.
+Для обычного режима `--threads N` задаёт число CPU-потоков; автоматически — до 8.
+`--doctor` проверяет зависимости Python и доступность ffmpeg/ffprobe.
+Наличие ffmpeg не гарантирует работоспособность NVENC: кодировщик проверяется
+отдельно при сборке, при недоступности используется CPU.
+
+В GitHub Actions добавлены проверки установки, HTTP-загрузки и коротких
+медиаэкспортов для Windows и Linux с Python 3.11/3.12.

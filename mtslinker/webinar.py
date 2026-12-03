@@ -45,7 +45,7 @@ def fetch_webinar_data(
     sanitized_name = re.sub(r'[\s\/:*?"<>|]+', '_', json_data['name'])
     directory = create_directory_if_not_exists(sanitized_name)
     _configure_recording_logging(directory)
-    output_video_path = os.path.join(directory, f'{sanitized_name}.mp4')
+    output_video_path = os.path.join(directory, f'{os.path.basename(directory)}.mp4')
 
     total_duration, video_clips, audio_clips = process_video_clips(
         directory, json_data, download_workers=download_workers

@@ -18,6 +18,8 @@ warnings.simplefilter("ignore")
 
 
 from mtslinker.downloader import download_video_chunks
+from mtslinker.runtime import OPTIONS
+from mtslinker.media_source import probe_source
 
 # 25 FPS is sufficient for lectures and screen recordings and reduces the
 # number of frames that must be filtered and encoded.
@@ -63,7 +65,7 @@ def _has_video_stream(path):
                 '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', path,
             ],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             check=False,
         )
     except OSError:
@@ -75,6 +77,8 @@ def _has_video_stream(path):
 
 def _open_video_clip(path):
     """Open a video fragment, tolerating files with incomplete FPS metadata."""
+    if OPTIONS.low_resource:
+        return probe_source(path)
     try:
         return VideoFileClip(path, fps_source='fps')
     except (KeyError, OSError, IndexError, ValueError, TypeError):
@@ -90,7 +94,7 @@ def _select_video_encoder(target_bitrate_kbps):
         probe = subprocess.run(
             ['ffmpeg', '-hide_banner', '-encoders'],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             check=False,
         )
         encoders = probe.stdout + probe.stderr
@@ -115,7 +119,7 @@ def _select_video_encoder(target_bitrate_kbps):
                 *options, '-f', 'null', '-'
             ],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             check=False,
         )
         if test.returncode == 0:
@@ -210,7 +214,11 @@ def _video_output_size(video_clips):
         if getattr(clip, '_mts_video_role', 'unknown') == 'screensharing'
     ]
     candidates = screen_shares or video_clips
-    return tuple(max(candidates, key=lambda clip: int(clip.w) * int(clip.h)).size)
+    width, height = max(candidates, key=lambda clip: int(clip.w) * int(clip.h)).size
+    if OPTIONS.low_resource:
+        scale = min(1.0, 1280 / width, 720 / height)
+        width, height = width * scale, height * scale
+    return max(2, int(width) // 2 * 2), max(2, int(height) // 2 * 2)
 
 
 def process_video_clips(
@@ -284,7 +292,7 @@ def process_video_clips(
                         ) from error
 
             try:
-                audio_clip = _set_clip_fps(AudioFileClip(downloaded_file_path), TARGET_AUDIO_FPS)
+                audio_clip = _set_clip_fps(probe_source(downloaded_file_path) if OPTIONS.low_resource else AudioFileClip(downloaded_file_path), TARGET_AUDIO_FPS)
                 audio_clip = audio_clip.with_start(start_time)
                 group, label = _audio_group(stream, audio_source_index)
                 audio_clip._mts_audio_group = group
@@ -312,6 +320,7 @@ def process_video_clips(
                 intervals = remaining
             for left, right in intervals:
                 segment = audio.subclipped(left - audio.start, right - audio.start).with_start(left)
+                segment._mts_source_offset = left - audio.start
                 segment._mts_audio_group = audio._mts_audio_group
                 segment._mts_audio_label = audio._mts_audio_label
                 audio_clips.append(segment)
@@ -382,6 +391,7 @@ def compile_final_video_ffmpeg(
     audio_clips: List[AudioFileClip],
     output_path: str,
     include_multitrack: bool = False,
+    software: bool = False,
 ) -> None:
     """Render the timeline in ffmpeg without a Python frame-generation loop."""
     if not video_clips:
@@ -390,7 +400,10 @@ def compile_final_video_ffmpeg(
     video_clips = _ordered_video_clips(video_clips)
     width, height = _video_output_size(video_clips)
     target_bitrate_kbps = _target_video_bitrate_kbps(video_clips, (width, height))
-    video_encoder, encoder_options = _select_video_encoder(target_bitrate_kbps)
+    if software:
+        video_encoder, encoder_options = 'libx264', ['-preset', 'ultrafast', '-b:v', f'{target_bitrate_kbps}k']
+    else:
+        video_encoder, encoder_options = _select_video_encoder(target_bitrate_kbps)
     logging.info('Using video encoder: %s at target bitrate %dkbps', video_encoder, target_bitrate_kbps)
     logging.info('Video canvas: %dx%d; screen sharing has compositing priority.', width, height)
     for layer_index, clip in enumerate(video_clips):
@@ -403,12 +416,12 @@ def compile_final_video_ffmpeg(
             float(clip.start or 0),
             os.path.basename(getattr(clip, 'filename', '') or '<generated>'),
         )
-    command = ['ffmpeg', '-y', '-loglevel', 'error']
+    command = ['ffmpeg', '-y', '-loglevel', 'error', '-filter_complex_threads', str(OPTIONS.thread_count)]
     for clip in [*video_clips, *audio_clips]:
         filename = getattr(clip, 'filename', None)
         if not filename:
             raise ValueError('A clip has no source filename for ffmpeg rendering.')
-        command.extend(['-i', filename])
+        command.extend(['-threads', str(OPTIONS.thread_count), '-i', filename])
 
     filters = [
         f'color=c=black:s={width}x{height}:r={TARGET_FPS}:d={total_duration},'
@@ -457,7 +470,8 @@ def compile_final_video_ffmpeg(
                 if include_multitrack else f'[{source_label}_master]'
             )
             filters.append(
-                f'[{input_index}:a]aresample={TARGET_AUDIO_FPS},asetpts=PTS-STARTPTS,'
+                f'[{input_index}:a]atrim=start={getattr(clip, "_mts_source_offset", 0)}:duration={clip.duration},'
+                f'aresample={TARGET_AUDIO_FPS},asetpts=PTS-STARTPTS,'
                 f'adelay={delay_ms}|{delay_ms}{split}'
             )
             audio_labels.append(f'[{source_label}_master]')
@@ -504,14 +518,14 @@ def compile_final_video_ffmpeg(
         '-filter_complex', ';'.join(filters),
         *output_options,
         '-c:v', video_encoder, *encoder_options, '-pix_fmt', 'yuv420p', '-r', str(TARGET_FPS),
-        '-threads', str(os.cpu_count() or 1), '-nostats', '-progress', 'pipe:1',
+        '-threads', str(OPTIONS.thread_count), '-nostats', '-progress', 'pipe:1',
         '-t', str(total_duration), output_path,
     ])
     error_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=error_log,
-            text=True, bufsize=1,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
     except BaseException:
         error_log.close()
@@ -572,9 +586,16 @@ def compile_final_video(total_duration: float, video_clips: List[VideoFileClip],
         return
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         details = getattr(error, 'output', None)
-        logging.warning('ffmpeg fast path failed (%s); falling back to MoviePy.', error)
+        logging.warning('ffmpeg fast path failed (%s); %s.', error,
+                        'retrying with CPU ffmpeg' if OPTIONS.low_resource else 'falling back to MoviePy')
         if details:
             logging.warning('ffmpeg fast path diagnostics: %s', str(details).strip())
+
+    if OPTIONS.low_resource:
+        logging.info('Retrying ffmpeg with CPU encoding in low-resource mode.')
+        compile_final_video_ffmpeg(total_duration, video_clips, audio_clips, output_path,
+                                   include_multitrack=include_multitrack, software=True)
+        return
 
     video_result = create_video_with_gaps(total_duration, video_clips)
 
@@ -623,7 +644,7 @@ def compile_final_video(total_duration: float, video_clips: List[VideoFileClip],
             audio=False,
             fps=TARGET_FPS,
             preset='ultrafast',
-            threads=os.cpu_count(),
+            threads=OPTIONS.thread_count,
             logger=None,
         )
         command = ['ffmpeg', '-y', '-loglevel', 'error', '-i',

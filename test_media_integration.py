@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from mtslinker.runtime import OPTIONS
 from mtslinker.processor import process_video_clips, compile_final_video, compile_final_video_ffmpeg, close_media_clip
 
 
@@ -36,6 +37,21 @@ class MediaIntegrationTests(unittest.TestCase):
                 self.assert_tracks(fallback)
             finally:
                 for clip in v+a:close_media_clip(clip)
+    def test_low_resource_without_moviepy_decoders(self):
+        with tempfile.TemporaryDirectory() as d:
+            av=os.path.join(d,'лекция.mp4')
+            subprocess.run(['ffmpeg','-y','-loglevel','error','-f','lavfi','-i','color=blue:s=64x64:r=25',
+                            '-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','0.4',
+                            '-c:v','libx264','-c:a','aac',av], check=True)
+            data={'duration':0.4,'eventLogs':[{'relativeTime':0,'data':{'url':'https://example.test/av.mp4'}}]}
+            with patch.object(OPTIONS, 'low_resource', True), \
+                 patch('mtslinker.processor.VideoFileClip', side_effect=AssertionError('Decoder must not open')), \
+                 patch('mtslinker.processor.download_video_chunks',return_value=[av]):
+                duration,v,a=process_video_clips(d,data)
+                out=os.path.join(d,'итог.mp4')
+                compile_final_video_ffmpeg(duration,v,a,out,True,software=True)
+                self.assert_tracks(out)
+
     def test_large_stderr_does_not_block_render(self):
         clip = SimpleNamespace(w=64, h=64, size=(64,64), duration=0.1, start=0,
                                filename='unused.mp4')

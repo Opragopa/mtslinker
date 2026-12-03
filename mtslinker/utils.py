@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 
 LOGS_ROOT = 'logs'
 LOG_FILENAME = 'mtslinker.log'
@@ -20,6 +21,8 @@ def initialize_logger():
 
 
 def create_directory_if_not_exists(directory: str) -> str:
-    if not os.path.exists(directory):
-        os.makedirs(directory)
+    directory = directory.rstrip(' .')[:120] or 'recording'
+    if re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', directory):
+        directory = '_' + directory
+    os.makedirs(directory, exist_ok=True)
     return directory
