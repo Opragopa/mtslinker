@@ -64,7 +64,7 @@ class MediaIntegrationTests(unittest.TestCase):
             compile_final_video_ffmpeg(0.1, [clip], [], 'unused.mp4')
 
     def assert_tracks(self,path):
-        r=subprocess.run(['ffprobe','-v','error','-show_streams','-of','json',path],capture_output=True,text=True,check=True)
+        r=subprocess.run(['ffprobe','-v','error','-show_streams','-of','json',path],capture_output=True,text=True,encoding="utf-8",errors="strict",check=True)
         streams=json.loads(r.stdout)['streams']
         self.assertEqual(sum(s['codec_type']=='audio' for s in streams),2)
         self.assertEqual(sum(s['codec_type']=='video' for s in streams),1)
