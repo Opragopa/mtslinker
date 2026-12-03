@@ -3,7 +3,7 @@ import os
 import re
 
 from mtslinker.downloader import construct_json_data_url, fetch_json_data
-from mtslinker.processor import compile_final_video, process_video_clips
+from mtslinker.processor import compile_final_video, process_video_clips, close_media_clip
 from mtslinker.utils import create_directory_if_not_exists
 
 
@@ -53,10 +53,14 @@ def fetch_webinar_data(
     logging.info(
         f'Downloaded and processed {len(video_clips) + len(audio_clips)} files ({total_duration} sec) for merging.')
 
-    compile_final_video(
-        total_duration, video_clips, audio_clips, output_video_path, max_duration,
-        include_multitrack=include_multitrack,
-    )
+    try:
+        compile_final_video(
+            total_duration, video_clips, audio_clips, output_video_path, max_duration,
+            include_multitrack=include_multitrack,
+        )
+    finally:
+        for clip in video_clips + audio_clips:
+            close_media_clip(clip)
     logging.info(f'Final video saved to {output_video_path}')
     
     return 1

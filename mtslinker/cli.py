@@ -1,6 +1,7 @@
 import argparse
 import logging
 import re
+from urllib.parse import urlsplit
 from mtslinker.webinar import fetch_webinar_data
 
 def parse_arguments():
@@ -33,18 +34,13 @@ def parse_arguments():
     return parser.parse_args()
 
 def extract_ids_from_url(url: str):
-    url_pattern = (
-        r'^https://my\.mts-link\.ru/(?:[^/]+/)?\d+/\d+/record-new/(\d+)(?:/record-file/(\d+))?$'
-    )
-    match = re.match(url_pattern, url)
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https' or not (host == 'mts-link.ru' or host.endswith('.mts-link.ru')):
+        return None, None
+    match = re.fullmatch(r'/(?:[^/]+/)*record-new/(\d+)(?:/record-file/(\d+))?/?', parsed.path)
+    return match.groups() if match else (None, None)
 
-    if match:
-        # If there's a second capturing group, it's for the recording ID
-        event_sessions = match.group(1)
-        record_id = match.group(2) if match.group(2) else None
-        return event_sessions, record_id
-    
-    return None, None
 
 def main():
     logging.basicConfig(
@@ -56,9 +52,9 @@ def main():
     args = parse_arguments()
 
     ids = extract_ids_from_url(args.url)
-    if not ids:
-        logging.error('Invalid URL format. Please check the link.')
-        return
+    if not ids[0] or args.download_workers < 1:
+        logging.error('Expected an MTS Link record-new URL and positive --download-workers.')
+        return 2
 
     event_sessions, record_id = ids
 
@@ -71,6 +67,8 @@ def main():
         include_multitrack=args.multitrack,
     ):
         logging.info('Download completed.')
+        return 0
+    return 1
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

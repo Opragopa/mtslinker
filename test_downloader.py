@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr
 
 from mtslinker.downloader import download_video_chunks
@@ -16,7 +17,9 @@ class DownloadProgressTests(unittest.TestCase):
                     file.write(b'x' * index)
 
             urls = [f'https://example.invalid/{name}' for name in names]
-            with redirect_stderr(io.StringIO()):
+            def fetched(url, path, callback):
+                return os.path.join(directory, url.rsplit('/', 1)[-1])
+            with redirect_stderr(io.StringIO()), patch('mtslinker.downloader.Transfers.fetch', side_effect=fetched):
                 result = download_video_chunks(
                     urls,
                     directory,

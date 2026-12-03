@@ -1,4 +1,3 @@
-import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Dict, Iterable, List, Union
@@ -8,7 +7,9 @@ import logging
 import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-TIMEOUT_SETTINGS = httpx.Timeout(None, connect=None)
+from mtslinker.transfer import Transfers, TIMEOUT, RETRIES, resource_path
+
+TIMEOUT_SETTINGS = TIMEOUT
 DEFAULT_DOWNLOAD_WORKERS = 8
 
 
@@ -26,15 +27,24 @@ def fetch_json_data(url: str, session_id: Union[str, None]) -> Dict:
     if session_id:
         cookies['sessionId'] = session_id
 
-    with httpx.Client(timeout=TIMEOUT_SETTINGS) as client:
-        response = client.get(
-            url,
-            headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
-            },
-            cookies=cookies
-        )
-        
+    with httpx.Client(timeout=TIMEOUT_SETTINGS, follow_redirects=True) as client:
+        for attempt in range(RETRIES):
+            try:
+                response = client.get(
+                    url,
+                    headers={
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
+                    },
+                    cookies=cookies
+                )
+                if response.status_code in (408, 429, 500, 502, 503, 504):
+                    response.raise_for_status()
+                break
+            except httpx.HTTPError as error:
+                if attempt == RETRIES - 1:
+                    raise
+                Transfers.delay(error, attempt)
+
     try:
         error_data = response.json()
         if error_data.get("error", {}).get("code") == 403:
@@ -55,34 +65,8 @@ def download_video_chunk(
     save_directory: str,
     progress_callback: Callable[[int, int], None] = None,
 ) -> str:
-    filename = os.path.basename(video_url)
-    file_path = os.path.join(save_directory, filename)
-
-    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-        logging.info('Using existing fragment: %s', filename)
-        size = os.path.getsize(file_path)
-        if progress_callback:
-            progress_callback(size, size)
-        return file_path
-
-    logging.info('Downloading fragment: %s', filename)
-    with open(file_path, 'wb') as file:
-        with httpx.Client(timeout=TIMEOUT_SETTINGS) as client:
-            with client.stream('GET', video_url) as response:
-                response.raise_for_status()
-                content_length = int(response.headers.get('content-length') or 0)
-                if progress_callback and content_length:
-                    progress_callback(content_length, 0)
-                downloaded = 0
-                for chunk in response.iter_bytes(chunk_size=8192):
-                    file.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_callback:
-                        progress_callback(0, len(chunk))
-                if progress_callback and not content_length:
-                    progress_callback(downloaded, 0)
-    logging.info('Downloaded fragment: %s (%.1f MB)', filename, os.path.getsize(file_path) / 1024**2)
-    return file_path
+    with Transfers() as transfers:
+        return transfers.fetch(video_url, resource_path(video_url, save_directory), progress_callback)
 
 
 def download_video_chunks(
@@ -93,9 +77,7 @@ def download_video_chunks(
 ) -> List[str]:
     """Download independent recording fragments concurrently.
 
-    ``executor.map`` keeps the result order identical to ``video_urls``. This
-    matters because the processor applies each downloaded file's event time
-    after the downloads complete.
+    Duplicate resources are transferred once; results retain the input order.
     """
     urls = list(video_urls)
     if not urls:
@@ -107,6 +89,10 @@ def download_video_chunks(
     if len(labels) != len(urls):
         raise ValueError('progress_labels must contain one label per video URL.')
 
+    original_urls = urls
+    label_by_url = dict(zip(urls, labels))
+    urls = list(dict.fromkeys(urls))
+    labels = [label_by_url[url] for url in urls]
     worker_count = min(max_workers, len(urls))
     logging.info('Downloading %d fragments with %d parallel workers.', len(urls), worker_count)
     label_order = list(dict.fromkeys(labels))
@@ -140,15 +126,15 @@ def download_video_chunks(
 
     results = [None] * len(urls)
     try:
-        with logging_redirect_tqdm(), ThreadPoolExecutor(
+        with Transfers(max_workers) as transfers, logging_redirect_tqdm(), ThreadPoolExecutor(
             max_workers=worker_count,
             thread_name_prefix='mtslinker-download',
         ) as executor:
             futures = {
                 executor.submit(
-                    download_video_chunk,
+                    transfers.fetch,
                     url,
-                    save_directory,
+                    resource_path(url, save_directory),
                     progress_callback(label),
                 ): (index, label)
                 for index, (url, label) in enumerate(zip(urls, labels))
@@ -165,4 +151,5 @@ def download_video_chunks(
     finally:
         for bar in bars.values():
             bar.close()
-    return results
+    by_url = dict(zip(urls, results))
+    return [by_url[url] for url in original_urls]

@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import subprocess
+import tempfile
 from typing import Dict, Tuple, List, Union
 
 import numpy as np
@@ -28,6 +29,22 @@ AUDIO_LOUDNORM = 'loudnorm=I=-14:TP=-1.0:LRA=11'
 # below; this is only the absolute safety floor for unknown dimensions.
 MIN_OUTPUT_VIDEO_BITRATE_KBPS = 900
 MAX_OUTPUT_VIDEO_BITRATE_KBPS = 6000
+
+
+def close_media_clip(clip):
+    """Close MoviePy readers including pipes of already-exited subprocesses."""
+    processes = []
+    for media in (clip, getattr(clip, 'audio', None)):
+        proc = getattr(getattr(media, 'reader', None), 'proc', None)
+        if proc is not None:
+            processes.append(proc)
+    try:
+        clip.close()
+    finally:
+        for proc in processes:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
 
 
 def _set_clip_fps(clip, fps):
@@ -236,32 +253,72 @@ def process_video_clips(
         progress_labels=progress_labels,
     )
     audio_source_index = 0
-    for downloaded_file_path, (_, start_time, stream) in zip(downloaded_paths, events):
-        has_video = _has_video_stream(downloaded_file_path)
-        if has_video is not False:
-            try:
-                video_clip = _set_clip_fps(_open_video_clip(downloaded_file_path), TARGET_FPS)
-                video_clip = video_clip.with_start(start_time)
-                video_clip._mts_video_role = _video_role(stream)
-                video_clips.append(video_clip)
+    embedded_audio = []
+    seen_events = set()
+    try:
+        for downloaded_file_path, (_, start_time, stream) in zip(downloaded_paths, events):
+            event_key = (downloaded_file_path, float(start_time), json.dumps(stream, sort_keys=True))
+            if event_key in seen_events:
                 continue
-            except (KeyError, OSError, IndexError, ValueError, TypeError) as error:
-                if has_video:
-                    raise RuntimeError(
-                        f'Video fragment contains a video stream but could not be opened: '
-                        f'{downloaded_file_path}'
-                    ) from error
+            seen_events.add(event_key)
+            has_video = _has_video_stream(downloaded_file_path)
+            if has_video is not False:
+                try:
+                    video_clip = _set_clip_fps(_open_video_clip(downloaded_file_path), TARGET_FPS)
+                    video_clip = video_clip.with_start(start_time)
+                    video_clip._mts_video_role = _video_role(stream)
+                    video_clips.append(video_clip)
+                    if video_clip.audio is not None:
+                        audio = video_clip.audio.with_start(start_time)
+                        group, label = _audio_group(stream, audio_source_index)
+                        audio._mts_audio_group = group
+                        audio._mts_audio_label = label
+                        embedded_audio.append(audio)
+                        audio_source_index += 1
+                    continue
+                except (KeyError, OSError, IndexError, ValueError, TypeError) as error:
+                    if has_video:
+                        raise RuntimeError(
+                            f'Video fragment contains a video stream but could not be opened: '
+                            f'{downloaded_file_path}'
+                        ) from error
 
-        try:
-            audio_clip = _set_clip_fps(AudioFileClip(downloaded_file_path), TARGET_AUDIO_FPS)
-            audio_clip = audio_clip.with_start(start_time)
-            group, label = _audio_group(stream, audio_source_index)
-            audio_clip._mts_audio_group = group
-            audio_clip._mts_audio_label = label
-            audio_source_index += 1
-            audio_clips.append(audio_clip)
-        except (KeyError, OSError, IndexError, ValueError, TypeError) as error:
-            logging.warning('Skipping unreadable fragment %s: %s', downloaded_file_path, error)
+            try:
+                audio_clip = _set_clip_fps(AudioFileClip(downloaded_file_path), TARGET_AUDIO_FPS)
+                audio_clip = audio_clip.with_start(start_time)
+                group, label = _audio_group(stream, audio_source_index)
+                audio_clip._mts_audio_group = group
+                audio_clip._mts_audio_label = label
+                audio_source_index += 1
+                audio_clips.append(audio_clip)
+            except (KeyError, OSError, IndexError, ValueError, TypeError) as error:
+                raise RuntimeError(f'Cannot read media fragment: {downloaded_file_path}') from error
+        # Prefer dedicated audio for the same identified MTS source, and retain
+        # embedded audio only on intervals not covered by that source.
+        for audio in embedded_audio:
+            intervals = [(float(audio.start), float(audio.end))]
+            for dedicated in audio_clips:
+                if dedicated._mts_audio_group != audio._mts_audio_group:
+                    continue
+                remaining = []
+                for left, right in intervals:
+                    if dedicated.end <= left or dedicated.start >= right:
+                        remaining.append((left, right))
+                    else:
+                        if left < dedicated.start:
+                            remaining.append((left, dedicated.start))
+                        if dedicated.end < right:
+                            remaining.append((dedicated.end, right))
+                intervals = remaining
+            for left, right in intervals:
+                segment = audio.subclipped(left - audio.start, right - audio.start).with_start(left)
+                segment._mts_audio_group = audio._mts_audio_group
+                segment._mts_audio_label = audio._mts_audio_label
+                audio_clips.append(segment)
+    except BaseException:
+        for clip in video_clips + audio_clips:
+            close_media_clip(clip)
+        raise
     logging.info('Classified fragments: %d video, %d audio.', len(video_clips), len(audio_clips))
     logging.info(f'Total duration of clips: {total_duration}')
 
@@ -450,13 +507,15 @@ def compile_final_video_ffmpeg(
         '-threads', str(os.cpu_count() or 1), '-nostats', '-progress', 'pipe:1',
         '-t', str(total_duration), output_path,
     ])
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    error_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+    try:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=error_log,
+            text=True, bufsize=1,
+        )
+    except BaseException:
+        error_log.close()
+        raise
     progress = tqdm.tqdm(
         total=total_duration,
         unit='s',
@@ -467,23 +526,36 @@ def compile_final_video_ffmpeg(
         # always safe even when one of the progress fields is unavailable.
         bar_format='{l_bar}{bar}| {n}/{total}s [{elapsed}<{remaining}, {rate_fmt}]',
     )
-    last_time = 0.0
-    for line in process.stdout or []:
-        if line.startswith(('out_time_us=', 'out_time_ms=')):
-            raw_value = line.split('=', 1)[1].strip()
-            if raw_value == 'N/A':
-                continue
-            value = float(raw_value)
-            current_time = value / 1_000_000
-            progress.update(max(0.0, min(current_time, total_duration) - last_time))
-            last_time = min(current_time, total_duration)
-        elif line.strip() == 'progress=end':
-            progress.update(max(0.0, total_duration - last_time))
-    process.wait()
-    progress.close()
-    error_output = process.stderr.read() if process.stderr else ''
-    if process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, command, output=error_output)
+    try:
+        last_time = 0.0
+        for line in process.stdout or []:
+            if line.startswith(('out_time_us=', 'out_time_ms=')):
+                raw_value = line.split('=', 1)[1].strip()
+                if raw_value == 'N/A':
+                    continue
+                value = float(raw_value)
+                current_time = value / 1_000_000
+                progress.update(max(0.0, min(current_time, total_duration) - last_time))
+                last_time = min(current_time, total_duration)
+            elif line.strip() == 'progress=end':
+                progress.update(max(0.0, total_duration - last_time))
+        process.wait()
+        error_log.seek(0)
+        error_output = error_log.read()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, output=error_output)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if process.stdout:
+            process.stdout.close()
+        error_log.close()
+        progress.close()
 
 
 def compile_final_video(total_duration: float, video_clips: List[VideoFileClip], audio_clips: List[AudioFileClip],
@@ -511,18 +583,28 @@ def compile_final_video(total_duration: float, video_clips: List[VideoFileClip],
     # second invocation causes ffmpeg to fail because filters cannot be used
     # together with stream copy. Normalize the temporary audio while encoding
     # it, then mux the already-normalized file into the video unchanged.
-    normalized_audio_path = None
-    if audio_clips:
-        combined_audio = create_audio_with_gaps(total_duration, audio_clips)
-        normalized_audio_path = output_path + '.normalized.m4a'
-        combined_audio.write_audiofile(
-            normalized_audio_path,
-            fps=TARGET_AUDIO_FPS,
-            codec='aac',
-            bitrate='192k',
-            ffmpeg_params=['-af', AUDIO_LOUDNORM],
-            logger=None,
-        )
+    audio_directory = tempfile.TemporaryDirectory(prefix='mtslinker-audio-')
+    audio_paths = []
+    try:
+        mixes = [('Master', audio_clips)] if audio_clips else []
+        if include_multitrack:
+            groups = {}
+            for clip in audio_clips:
+                key = getattr(clip, '_mts_audio_group', id(clip))
+                groups.setdefault(key, []).append(clip)
+            mixes.extend((getattr(clips[0], '_mts_audio_label', 'Аудио'), clips)
+                         for clips in sorted(groups.values(), key=lambda clips:
+                             getattr(clips[0], '_mts_audio_label', '') != 'Лектор'))
+        for index, (title, clips) in enumerate(mixes):
+            path = os.path.join(audio_directory.name, f'{index}.m4a')
+            mixed = create_audio_with_gaps(total_duration, clips).with_duration(total_duration)
+            mixed.write_audiofile(path, fps=TARGET_AUDIO_FPS, codec='aac', bitrate='192k',
+                                  ffmpeg_params=['-af', AUDIO_LOUDNORM], logger=None)
+            audio_paths.append((title, path))
+    except BaseException:
+        audio_directory.cleanup()
+        video_result.close()
+        raise
 
     # The MoviePy fallback concatenates decoded clips and can retain a longer
     # duration when source metadata contains overlapping or rotated streams.
@@ -536,15 +618,23 @@ def compile_final_video(total_duration: float, video_clips: List[VideoFileClip],
 
     try:
         video_result.write_videofile(
-            output_path,
+            os.path.join(audio_directory.name, 'video.mp4'),
             codec='libx264',
-            audio=normalized_audio_path or False,
-            audio_codec='copy' if normalized_audio_path else None,
+            audio=False,
             fps=TARGET_FPS,
             preset='ultrafast',
             threads=os.cpu_count(),
             logger=None,
         )
+        command = ['ffmpeg', '-y', '-loglevel', 'error', '-i',
+                   os.path.join(audio_directory.name, 'video.mp4')]
+        for title, path in audio_paths:
+            command.extend(['-i', path])
+        command.extend(['-map', '0:v:0'])
+        for index, (title, _) in enumerate(audio_paths):
+            command.extend(['-map', f'{index+1}:a:0', f'-metadata:s:a:{index}', f'handler_name={title}'])
+        command.extend(['-c', 'copy', '-t', str(total_duration), output_path])
+        subprocess.run(command, check=True, capture_output=True, text=True)
     finally:
-        if normalized_audio_path and os.path.exists(normalized_audio_path):
-            os.remove(normalized_audio_path)
+        video_result.close()
+        audio_directory.cleanup()
